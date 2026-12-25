@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
+  build-and-test:
     runs-on: ubuntu-latest
 
     steps:
@@ -32,6 +32,33 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Decode Fixed Signing Keystore (if Secrets configured)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            KS_PATH="${RUNNER_TEMP}/fixed-signing.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KS_PATH"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            {
+              echo "SIGNING_KEYSTORE_PATH=${KS_PATH}"
+              echo "SIGNING_STORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}"
+              echo "SIGNING_KEY_ALIAS=${ANDROID_KEY_ALIAS}"
+              echo "SIGNING_KEY_PASSWORD=${KEY_PASS}"
+              echo "SIGNING_MODE=fixed-keystore"
+            } >> "$GITHUB_ENV"
+            echo "Fixed signing keystore configured at ${KS_PATH} (overwrite updates enabled)."
+          else
+            echo "SIGNING_MODE=ephemeral-debug" >> "$GITHUB_ENV"
+            echo "::notice::Fixed signing Secrets are not configured yet. Falling back to default debug keystore."
+          fi
+
+      - name: Run Unit Tests
+        run: gradle testDebugUnitTest --stacktrace
+
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
 
@@ -44,21 +71,32 @@ jobs:
           fi
           ls -lh "$APK_PATH"
 
-      - name: Publish APK to GitHub Releases
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-timer-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish Debug APK to GitHub Releases (latest)
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          TAG="latest-debug"
           SHORT_SHA="${GITHUB_SHA::7}"
-          TAG="debug-build-${{ github.run_number }}"
-          TITLE="Debug Build #${{ github.run_number }} (${SHORT_SHA})"
+          VERSION_CODE=$((100 + ${{ github.run_number }}))
+          TITLE="SessionTimer Debug APK (Build #${{ github.run_number }} / v1.0.${{ github.run_number }} / ${SHORT_SHA})"
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          NOTES="Automated debug APK build from commit ${GITHUB_SHA}.
+          - versionCode: ${VERSION_CODE}
+          - signing: ${SIGNING_MODE}"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${APK_PATH}#app-debug.apk" --clobber
-            gh release edit "$TAG" --title "$TITLE" --latest
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest
           else
             gh release create "$TAG" "${APK_PATH}#app-debug.apk" \
               --title "$TITLE" \
-              --notes "Commit: ${GITHUB_SHA}" \
+              --notes "$NOTES" \
               --latest
           fi
