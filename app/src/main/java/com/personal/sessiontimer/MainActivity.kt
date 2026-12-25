@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
                 val settings by settingsRepository.settings.collectAsStateWithLifecycle()
                 val sessionPhase by SessionRuntimeState.phase.collectAsStateWithLifecycle()
                 val isServiceConnected by SessionRuntimeState.isServiceConnected.collectAsStateWithLifecycle()
+                val eventLogs by SessionRuntimeState.eventLogs.collectAsStateWithLifecycle()
 
                 var setupState by remember {
                     mutableStateOf(PermissionStatusHelper.checkAll(this))
@@ -81,6 +82,7 @@ class MainActivity : ComponentActivity() {
                     setupState = setupState,
                     sessionPhase = sessionPhase,
                     isServiceConnected = isServiceConnected,
+                    eventLogs = eventLogs,
                     installedApps = installedApps,
                     isLoadingApps = isLoadingApps,
                     onToggleMasterSwitch = settingsRepository::setServiceEnabled,
@@ -121,6 +123,7 @@ class MainActivity : ComponentActivity() {
                         PermissionStatusHelper.openAppDetailsSettings(this)
                     },
                     onRefreshStatus = refreshSetupState,
+                    onClearEventLogs = SessionRuntimeState::clearLogs,
                 )
             }
         }

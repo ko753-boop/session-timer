@@ -79,6 +79,7 @@ fun MainScreen(
     setupState: SystemSetupState,
     sessionPhase: SessionPhase,
     isServiceConnected: Boolean,
+    eventLogs: List<String>,
     installedApps: List<InstalledApp>,
     isLoadingApps: Boolean,
     onToggleMasterSwitch: (Boolean) -> Unit,
@@ -90,10 +91,12 @@ fun MainScreen(
     onRequestBatteryOptimizationExclusion: () -> Unit,
     onOpenAppDetailsSettings: () -> Unit,
     onRefreshStatus: () -> Unit,
+    onClearEventLogs: () -> Unit,
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showSelectedOnly by rememberSaveable { mutableStateOf(false) }
     var showRestrictedHelp by rememberSaveable { mutableStateOf(!setupState.isAccessibilityEnabled) }
+    var showEventLogs by rememberSaveable { mutableStateOf(false) }
 
     val installedPackageMap = remember(installedApps) {
         installedApps.associateBy { it.packageName }
@@ -178,6 +181,16 @@ fun MainScreen(
                     graceSeconds = settings.graceSeconds,
                     onLimitMinutesChange = onLimitMinutesChange,
                     onGraceSecondsChange = onGraceSecondsChange,
+                )
+            }
+
+            // 3.5 監視診断ログ（折りたたみ）
+            item(key = "diagnostic_log_card") {
+                DiagnosticLogCard(
+                    logs = eventLogs,
+                    expanded = showEventLogs,
+                    onToggleExpanded = { showEventLogs = !showEventLogs },
+                    onClear = onClearEventLogs,
                 )
             }
 
@@ -815,3 +828,102 @@ private fun AppIconImage(
         }
     }
 }
+
+@Composable
+private fun DiagnosticLogCard(
+    logs: List<String>,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpanded)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Info,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "監視診断ログ（最新 ${logs.size}件）",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = if (expanded) {
+                        Icons.Filled.KeyboardArrowUp
+                    } else {
+                        Icons.Filled.KeyboardArrowDown
+                    },
+                    contentDescription = null,
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (logs.isEmpty()) {
+                        Text(
+                            text = "まだ記録されたイベントはありません",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                logs.take(15).forEach { line ->
+                                    Text(
+                                        text = line,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            OutlinedButton(
+                                onClick = onClear,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = "ログをクリア",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

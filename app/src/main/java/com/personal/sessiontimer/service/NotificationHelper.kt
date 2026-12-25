@@ -42,11 +42,17 @@ object NotificationHelper {
         ensureWarningChannel(context)
     }
 
+    @Volatile
+    private var legacyChannelChecked = false
+
     fun ensureStatusChannel(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        // 旧IMPORTANCE_LOWチャンネルが残っていれば削除し、IMPORTANCE_MINチャンネルへ統一
-        if (nm.getNotificationChannel(LEGACY_STATUS_CHANNEL_ID) != null) {
-            nm.deleteNotificationChannel(LEGACY_STATUS_CHANNEL_ID)
+        if (!legacyChannelChecked) {
+            legacyChannelChecked = true
+            // 旧IMPORTANCE_LOWチャンネルが残っていれば削除し、IMPORTANCE_MINチャンネルへ統一
+            if (nm.getNotificationChannel(LEGACY_STATUS_CHANNEL_ID) != null) {
+                nm.deleteNotificationChannel(LEGACY_STATUS_CHANNEL_ID)
+            }
         }
         if (nm.getNotificationChannel(STATUS_CHANNEL_ID) != null) return
 

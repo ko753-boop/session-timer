@@ -5,11 +5,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.content.ContextCompat
 import com.personal.sessiontimer.data.InstalledAppsLoader
 import com.personal.sessiontimer.data.SettingsRepository
@@ -29,7 +31,7 @@ class SessionMonitorService : AccessibilityService() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var serviceScope: CoroutineScope = createServiceScope()
 
     private lateinit var settingsRepository: SettingsRepository
 
@@ -111,6 +113,9 @@ class SessionMonitorService : AccessibilityService() {
                     // 画面オフ時はデバウンス無しで即座にキャンセル・リセット（ONなら待機表示へ戻す）
                     mainHandler.post {
                         lastEventPackage = null
+                        if (state != State.IDLE) {
+                            SessionRuntimeState.appendLog("RESET: screen_off")
+                        }
                         resetSession()
                     }
                 }
@@ -120,9 +125,10 @@ class SessionMonitorService : AccessibilityService() {
                     mainHandler.post {
                         val settings = settingsRepository.current
                         if (!settings.isServiceEnabled) return@post
-                        val foregroundPkg = resolveForegroundPackage(fallbackToLastEvent = false)
-                        if (foregroundPkg != null && foregroundPkg in settings.monitoredPackages) {
-                            handleTargetPackageForeground(foregroundPkg, settings)
+                        val foregroundPkg = findVisibleMonitoredPackage(settings.monitoredPackages)
+                        if (foregroundPkg != null) {
+                            lastEventPackage = foregroundPkg
+                            handleTargetPackageForeground(foregroundPkg, settings, "user_present")
                         } else if (state == State.IDLE) {
                             NotificationHelper.showStandbyNotification(applicationContext)
                         }
@@ -137,10 +143,13 @@ class SessionMonitorService : AccessibilityService() {
         instance = this
         selfDisabling = false
         isCleanedUp = false
+        serviceScope.cancel()
+        serviceScope = createServiceScope()
         settingsRepository = SettingsRepository.getInstance(applicationContext)
         NotificationHelper.ensureChannels(applicationContext)
         NotificationHelper.cancelDisabledNotification(applicationContext)
         SessionRuntimeState.updateServiceConnected(true)
+        SessionRuntimeState.appendLog("SERVICE_CONNECTED")
 
         registerScreenStateReceiver()
         observeSettingsChanges()
@@ -155,16 +164,10 @@ class SessionMonitorService : AccessibilityService() {
 
         val eventPkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
 
-        // 通知シェード（クイックパネル）や音量バー等のシステムUIへの一時フォーカス移動は無視
-        if (eventPkg == SYSTEM_UI_PACKAGE) {
-            return
-        }
-
-        lastEventPackage = eventPkg
-
         val settings = settingsRepository.current
         if (!settings.isServiceEnabled) {
             if (state != State.IDLE) {
+                SessionRuntimeState.appendLog("RESET: master_switch_off")
                 resetSession(clearNotification = true)
             } else {
                 NotificationHelper.cancelAllNotifications(applicationContext)
@@ -173,28 +176,63 @@ class SessionMonitorService : AccessibilityService() {
         }
 
         if (!isScreenInteractive()) {
+            if (state != State.IDLE) {
+                SessionRuntimeState.appendLog("RESET: screen_non_interactive")
+            }
             resetSession()
             return
         }
 
-        if (eventPkg in settings.monitoredPackages) {
-            handleTargetPackageForeground(eventPkg, settings)
-        } else {
-            handleNonTargetPackageEvent()
+        val eventClassName = event.className?.toString()
+        if (
+            eventPkg !in settings.monitoredPackages &&
+            ForegroundMonitorPolicy.isIgnoredSystemOrOverlayEvent(eventPkg, eventClassName)
+        ) {
+            return
+        }
+
+        val windows = captureWindowSnapshots()
+        val activeRootPkg = readActiveRootPackage()
+        val decision = ForegroundMonitorPolicy.evaluateWindowStateEvent(
+            eventPackage = eventPkg,
+            eventClassName = eventClassName,
+            eventWindowId = event.windowId,
+            monitoredPackages = settings.monitoredPackages,
+            windows = windows,
+            activeRootPackage = activeRootPkg,
+        )
+
+        when (decision) {
+            is EventDecision.Ignore -> return
+
+            is EventDecision.MonitoredVisible -> {
+                lastEventPackage = decision.packageName
+                handleTargetPackageForeground(decision.packageName, settings, decision.reason)
+            }
+
+            is EventDecision.NonTargetForeground -> {
+                lastEventPackage = decision.packageName
+                handleNonTargetPackageEvent(decision.packageName)
+            }
         }
     }
 
     override fun onInterrupt() {
         // サービス中断時は進行中タイマーを安全にリセット
-        mainHandler.post { resetSession() }
+        mainHandler.post {
+            SessionRuntimeState.appendLog("RESET: service_interrupted")
+            resetSession()
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        SessionRuntimeState.appendLog("SERVICE_UNBIND")
         cleanup(showDisabledNotice = true)
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        SessionRuntimeState.appendLog("SERVICE_DESTROY")
         cleanup(showDisabledNotice = true)
         super.onDestroy()
     }
@@ -203,10 +241,14 @@ class SessionMonitorService : AccessibilityService() {
         serviceScope.launch {
             settingsRepository.settings.collect { settings ->
                 if (!settings.isServiceEnabled) {
+                    if (state != State.IDLE) {
+                        SessionRuntimeState.appendLog("RESET: settings_disabled")
+                    }
                     resetSession(clearNotification = true)
                 } else {
                     val currentTarget = activeTargetPackage
                     if (currentTarget != null && currentTarget !in settings.monitoredPackages) {
+                        SessionRuntimeState.appendLog("RESET: target_unchecked ($currentTarget)")
                         resetSession(clearNotification = false)
                     } else if (state == State.IDLE) {
                         NotificationHelper.showStandbyNotification(applicationContext)
@@ -245,7 +287,11 @@ class SessionMonitorService : AccessibilityService() {
         isScreenReceiverRegistered = false
     }
 
-    private fun handleTargetPackageForeground(packageName: String, settings: TimerSettings) {
+    private fun handleTargetPackageForeground(
+        packageName: String,
+        settings: TimerSettings,
+        reason: String,
+    ) {
         // 非対象遷移の1.5秒デバウンスが動いていればキャンセル
         mainHandler.removeCallbacks(nonTargetDebounceRunnable)
 
@@ -254,6 +300,7 @@ class SessionMonitorService : AccessibilityService() {
         activeTargetLabel = appLabel
 
         if (state == State.IDLE) {
+            SessionRuntimeState.appendLog("START: $packageName ($reason)")
             startMonitoringTimer(
                 packageName = packageName,
                 appLabel = appLabel,
@@ -264,10 +311,11 @@ class SessionMonitorService : AccessibilityService() {
         // MONITORING または WARNING 中に対象アプリへ戻った場合はセッションを維持
     }
 
-    private fun handleNonTargetPackageEvent() {
+    private fun handleNonTargetPackageEvent(nonTargetPackage: String) {
         if (state == State.IDLE) return
 
         // 音量バーや通知シェードの一時的な割り込みで誤リセットしないよう1.5秒のデバウンス
+        SessionRuntimeState.appendLog("DEBOUNCE_START: $nonTargetPackage")
         mainHandler.removeCallbacks(nonTargetDebounceRunnable)
         mainHandler.postDelayed(
             nonTargetDebounceRunnable,
@@ -279,20 +327,37 @@ class SessionMonitorService : AccessibilityService() {
         if (state == State.IDLE) return
 
         if (!isScreenInteractive()) {
+            SessionRuntimeState.appendLog("RESET: debounce_screen_off")
             resetSession()
             return
         }
 
         val settings = settingsRepository.current
         if (!settings.isServiceEnabled) {
+            SessionRuntimeState.appendLog("RESET: debounce_disabled")
             resetSession(clearNotification = true)
             return
         }
 
-        // 1.5秒経過時点で実際に画面最前面にいるアプリを確認し、対象外が続いていればリセット確定
-        val foregroundPkg = resolveForegroundPackage(fallbackToLastEvent = true)
-        if (foregroundPkg == null || foregroundPkg !in settings.monitoredPackages) {
-            resetSession()
+        // 1.5秒経過時点で実際に画面に表示中のアプリウィンドウを確認し、対象外が続いていればリセット確定
+        val decision = ForegroundMonitorPolicy.evaluateDebounceExpiry(
+            monitoredPackages = settings.monitoredPackages,
+            windows = captureWindowSnapshots(),
+            activeRootPackage = readActiveRootPackage(),
+            lastEventPackage = lastEventPackage,
+            activeTargetPackage = activeTargetPackage,
+        )
+
+        when (decision) {
+            is DebounceDecision.KeepMonitoring -> {
+                lastEventPackage = decision.packageName
+                SessionRuntimeState.appendLog("DEBOUNCE_KEEP: ${decision.reason}")
+            }
+
+            is DebounceDecision.ResetSession -> {
+                SessionRuntimeState.appendLog("RESET: ${decision.reason}")
+                resetSession()
+            }
         }
     }
 
@@ -346,12 +411,14 @@ class SessionMonitorService : AccessibilityService() {
 
         val settings = settingsRepository.current
         if (!settings.isServiceEnabled || !isScreenInteractive()) {
+            SessionRuntimeState.appendLog("RESET: limit_inactive")
             resetSession()
             return
         }
 
-        val foregroundPkg = resolveForegroundPackage(fallbackToLastEvent = true)
-        if (foregroundPkg == null || foregroundPkg !in settings.monitoredPackages) {
+        val foregroundPkg = resolveMonitoredForegroundPackage(settings)
+        if (foregroundPkg == null) {
+            SessionRuntimeState.appendLog("RESET: limit_not_foreground")
             resetSession()
             return
         }
@@ -365,6 +432,7 @@ class SessionMonitorService : AccessibilityService() {
         val returnHomeAt = SystemClock.elapsedRealtime() + graceMs
         state = State.WARNING
         warningReturnHomeAtElapsedRealtimeMs = returnHomeAt
+        SessionRuntimeState.appendLog("WARNING: $foregroundPkg (${graceSeconds}s)")
 
         mainHandler.removeCallbacks(statusTickRunnable)
         NotificationHelper.cancelStatusNotification(applicationContext)
@@ -397,10 +465,13 @@ class SessionMonitorService : AccessibilityService() {
         val settings = settingsRepository.current
         val shouldGoHome = settings.isServiceEnabled &&
             isScreenInteractive() &&
-            isForegroundMonitored(settings)
+            resolveMonitoredForegroundPackage(settings) != null
 
         if (shouldGoHome) {
+            SessionRuntimeState.appendLog("GO_HOME: ${activeTargetPackage ?: "unknown"}")
             performGlobalAction(GLOBAL_ACTION_HOME)
+        } else {
+            SessionRuntimeState.appendLog("GRACE_SKIP: not_foreground")
         }
 
         resetSession()
@@ -413,17 +484,16 @@ class SessionMonitorService : AccessibilityService() {
             return
         }
 
-        val targetPkg = activeTargetPackage
-            ?: resolveForegroundPackage(fallbackToLastEvent = true)?.takeIf {
-                it in settings.monitoredPackages
-            }
+        val targetPkg = activeTargetPackage?.takeIf { it in settings.monitoredPackages }
+            ?: resolveMonitoredForegroundPackage(settings)
 
-        if (targetPkg == null || targetPkg !in settings.monitoredPackages) {
+        if (targetPkg == null) {
             resetSession()
             return
         }
 
         val appLabel = InstalledAppsLoader.resolveAppLabel(applicationContext, targetPkg)
+        SessionRuntimeState.appendLog("EXTEND: $targetPkg (+${SettingsRepository.EXTEND_MINUTES}m)")
         startMonitoringTimer(
             packageName = targetPkg,
             appLabel = appLabel,
@@ -433,6 +503,7 @@ class SessionMonitorService : AccessibilityService() {
     }
 
     private fun pauseMonitoring() {
+        SessionRuntimeState.appendLog("PAUSE_FROM_NOTIFICATION")
         settingsRepository.setServiceEnabled(false)
         resetSession(clearNotification = true)
     }
@@ -460,30 +531,60 @@ class SessionMonitorService : AccessibilityService() {
         }
     }
 
-    private fun isForegroundMonitored(settings: TimerSettings): Boolean {
-        val foregroundPkg = resolveForegroundPackage(fallbackToLastEvent = true)
-        return foregroundPkg != null && foregroundPkg in settings.monitoredPackages
+    private fun findVisibleMonitoredPackage(monitoredPackages: Set<String>): String? {
+        return ForegroundMonitorPolicy.findVisibleMonitoredPackage(
+            monitoredPackages = monitoredPackages,
+            windows = captureWindowSnapshots(),
+            activeRootPackage = readActiveRootPackage(),
+        )
     }
 
-    /**
-     * 画面最前面にあるアクティブウィンドウのパッケージ名を取得する。
-     * 音量バー・IME・通知シェード（com.android.systemui）などのシステムUI表示時は
-     * 背後の監視対象アプリが維持されているものとして扱う。
-     */
-    private fun resolveForegroundPackage(fallbackToLastEvent: Boolean): String? {
-        val activeRootPkg = runCatching {
+    private fun resolveMonitoredForegroundPackage(settings: TimerSettings): String? {
+        val decision = ForegroundMonitorPolicy.evaluateDebounceExpiry(
+            monitoredPackages = settings.monitoredPackages,
+            windows = captureWindowSnapshots(),
+            activeRootPackage = readActiveRootPackage(),
+            lastEventPackage = lastEventPackage,
+            activeTargetPackage = activeTargetPackage,
+        )
+        return (decision as? DebounceDecision.KeepMonitoring)?.packageName
+    }
+
+    private fun captureWindowSnapshots(): List<WindowSnapshot> {
+        return runCatching {
+            val rawWindows: List<AccessibilityWindowInfo> =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val all = ArrayList<AccessibilityWindowInfo>()
+                    val sparse = windowsOnAllDisplays
+                    for (i in 0 until sparse.size()) {
+                        all.addAll(sparse.valueAt(i))
+                    }
+                    all
+                } else {
+                    windows.orEmpty()
+                }
+
+            rawWindows.map { window ->
+                val pkg = runCatching {
+                    window.root?.packageName?.toString()?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+                WindowSnapshot(
+                    id = window.id,
+                    isApplication = window.type == AccessibilityWindowInfo.TYPE_APPLICATION,
+                    packageName = pkg,
+                    isActive = window.isActive,
+                    isFocused = window.isFocused,
+                )
+            }
+        }.onFailure { error ->
+            SessionRuntimeState.appendLog("WINDOW_READ_ERR: ${error.javaClass.simpleName}")
+        }.getOrDefault(emptyList())
+    }
+
+    private fun readActiveRootPackage(): String? {
+        return runCatching {
             rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
         }.getOrNull()
-
-        if (activeRootPkg != null && activeRootPkg != SYSTEM_UI_PACKAGE) {
-            return activeRootPkg
-        }
-
-        if (activeRootPkg == SYSTEM_UI_PACKAGE && activeTargetPackage != null) {
-            return activeTargetPackage
-        }
-
-        return if (fallbackToLastEvent) lastEventPackage else null
     }
 
     private fun isScreenInteractive(): Boolean {
@@ -492,6 +593,7 @@ class SessionMonitorService : AccessibilityService() {
     }
 
     private fun disableFromTile() {
+        SessionRuntimeState.appendLog("DISABLE_FROM_TILE")
         cleanup(showDisabledNotice = true)
         disableSelf()
         mainHandler.postDelayed({ selfDisabling = false }, SELF_DISABLE_SETTLE_MS)
@@ -542,9 +644,11 @@ class SessionMonitorService : AccessibilityService() {
     }
 
     companion object {
-        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val STATUS_UPDATE_INTERVAL_MS = 1000L
         private const val SELF_DISABLE_SETTLE_MS = 1500L
+
+        private fun createServiceScope(): CoroutineScope =
+            CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
         @Volatile
         private var instance: SessionMonitorService? = null
