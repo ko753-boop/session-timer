@@ -20,14 +20,20 @@ import com.personal.sessiontimer.data.SettingsRepository
 
 object NotificationHelper {
 
-    // チャンネルA: 常駐ステータス・タイマー・停止中表示用（IMPORTANCE_MIN: 音なし・バイブなし・時計横アイコンなし）
+    // チャンネルA: 通常監視（待機中・視聴中）用（IMPORTANCE_MIN: 音なし・バイブなし・時計横アイコンなし）
     private const val LEGACY_STATUS_CHANNEL_ID = "session_status_channel"
     const val STATUS_CHANNEL_ID = "session_status_silent_channel"
+    const val STATUS_CHANNEL_IMPORTANCE = NotificationManager.IMPORTANCE_MIN
     const val STATUS_NOTIFICATION_ID = 1002
+
+    // チャンネルB: 停止中（戻し忘れ注意）用（IMPORTANCE_LOW: 音・バイブ・ポップアップなし、時計横アイコンのみ表示）
+    const val PAUSED_WARNING_CHANNEL_ID = "session_paused_warning"
+    const val PAUSED_WARNING_CHANNEL_IMPORTANCE = NotificationManager.IMPORTANCE_LOW
     const val DISABLED_NOTIFICATION_ID = 1003
 
-    // チャンネルB: 制限時間到達時の警告アラート用（音あり・バイブあり・ヘッドアップ通知あり）
+    // チャンネルC: 制限時間到達時の警告アラート用（音あり・バイブあり・ヘッドアップ通知あり）
     const val WARNING_CHANNEL_ID = "session_warning_channel"
+    const val WARNING_CHANNEL_IMPORTANCE = NotificationManager.IMPORTANCE_HIGH
     const val WARNING_NOTIFICATION_ID = 1001
 
     private const val REQUEST_CODE_OPEN_APP = 100
@@ -39,6 +45,7 @@ object NotificationHelper {
 
     fun ensureChannels(context: Context) {
         ensureStatusChannel(context)
+        ensurePausedWarningChannel(context)
         ensureWarningChannel(context)
     }
 
@@ -59,9 +66,30 @@ object NotificationHelper {
         val channel = NotificationChannel(
             STATUS_CHANNEL_ID,
             context.getString(R.string.notification_status_channel_name),
-            NotificationManager.IMPORTANCE_MIN
+            STATUS_CHANNEL_IMPORTANCE
         ).apply {
             description = context.getString(R.string.notification_status_channel_description)
+            enableVibration(false)
+            enableLights(false)
+            setSound(null, null)
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setBypassDnd(false)
+        }
+
+        nm.createNotificationChannel(channel)
+    }
+
+    fun ensurePausedWarningChannel(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(PAUSED_WARNING_CHANNEL_ID) != null) return
+
+        val channel = NotificationChannel(
+            PAUSED_WARNING_CHANNEL_ID,
+            context.getString(R.string.notification_paused_warning_channel_name),
+            PAUSED_WARNING_CHANNEL_IMPORTANCE
+        ).apply {
+            description = context.getString(R.string.notification_paused_warning_channel_description)
             enableVibration(false)
             enableLights(false)
             setSound(null, null)
@@ -86,7 +114,7 @@ object NotificationHelper {
         val channel = NotificationChannel(
             WARNING_CHANNEL_ID,
             context.getString(R.string.notification_channel_name),
-            NotificationManager.IMPORTANCE_HIGH
+            WARNING_CHANNEL_IMPORTANCE
         ).apply {
             description = context.getString(R.string.notification_channel_description)
             enableVibration(true)
@@ -173,19 +201,19 @@ object NotificationHelper {
     }
 
     fun showDisabledNotification(context: Context) {
-        ensureStatusChannel(context)
+        ensurePausedWarningChannel(context)
         cancelActiveNotifications(context)
         if (!hasPostNotificationPermission(context)) return
 
         val title = "Session Timer 停止中（戻し忘れ注意）"
         val text = "タップしてユーザー補助をオンに戻してください"
 
-        val notification = NotificationCompat.Builder(context, STATUS_CHANNEL_ID)
+        val notification = NotificationCompat.Builder(context, PAUSED_WARNING_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_timer)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
@@ -209,6 +237,7 @@ object NotificationHelper {
         alertUser: Boolean = true,
     ) {
         ensureWarningChannel(context)
+        cancelDisabledNotification(context)
         if (!hasPostNotificationPermission(context)) return
 
         val safeRemaining = remainingGraceSeconds.coerceAtLeast(0)

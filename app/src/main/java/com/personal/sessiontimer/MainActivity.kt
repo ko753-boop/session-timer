@@ -20,6 +20,7 @@ import com.personal.sessiontimer.data.InstalledApp
 import com.personal.sessiontimer.data.InstalledAppsLoader
 import com.personal.sessiontimer.data.SettingsRepository
 import com.personal.sessiontimer.service.NotificationHelper
+import com.personal.sessiontimer.service.SessionMonitorService
 import com.personal.sessiontimer.service.SessionRuntimeState
 import com.personal.sessiontimer.ui.MainScreen
 import com.personal.sessiontimer.ui.theme.SessionTimerTheme
@@ -55,7 +56,11 @@ class MainActivity : ComponentActivity() {
 
                 val refreshSetupState = remember {
                     {
-                        setupState = PermissionStatusHelper.checkAll(this@MainActivity)
+                        val latest = PermissionStatusHelper.checkAll(this@MainActivity)
+                        setupState = latest
+                        if (latest.isAccessibilityEnabled && SessionMonitorService.isServiceRunning()) {
+                            NotificationHelper.cancelDisabledNotification(applicationContext)
+                        }
                     }
                 }
 

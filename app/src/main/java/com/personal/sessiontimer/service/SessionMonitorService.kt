@@ -619,10 +619,21 @@ class SessionMonitorService : AccessibilityService() {
         if (isCleanedUp) return
         isCleanedUp = true
 
+        unregisterScreenStateReceiver()
+        serviceScope.cancel()
+        val wasCurrentInstance = instance === this
+        if (wasCurrentInstance) {
+            instance = null
+            SessionRuntimeState.updateServiceConnected(false)
+        }
+
         val performCleanup = {
             stopTimersAndClearState()
             if (showDisabledNotice) {
-                NotificationHelper.showDisabledNotification(applicationContext)
+                // 新しいサービスインスタンスが既に再接続済みなら停止中通知で上書きしない
+                if (instance == null) {
+                    NotificationHelper.showDisabledNotification(applicationContext)
+                }
             } else {
                 NotificationHelper.cancelAllNotifications(applicationContext)
             }
@@ -634,12 +645,6 @@ class SessionMonitorService : AccessibilityService() {
             mainHandler.post(performCleanup)
         }
 
-        unregisterScreenStateReceiver()
-        serviceScope.cancel()
-        SessionRuntimeState.updateServiceConnected(false)
-        if (instance === this) {
-            instance = null
-        }
         SessionTimerTileService.requestTileUpdate(applicationContext)
     }
 
